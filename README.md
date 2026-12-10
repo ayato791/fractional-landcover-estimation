@@ -2,6 +2,12 @@
 
 衛星画像を用いて、1画素内の土地被覆構成比率を推定するための研究コードをまとめたリポジトリです。
 
+## Author
+
+**Ayato Kanno (菅野恵杜)**
+
+本リポジトリの研究コードは、Ayato Kanno (菅野恵杜)が開発・実装したものです。
+
 ## 概要
 
 Sentinel-2 のような中解像度衛星画像では、1つの画素（10m × 10m）の中に複数の土地被覆クラスが混在しています。  
@@ -115,3 +121,11 @@ docker compose up -d
 docker compose exec fractional-landcover bash
 
 10. 学習を実行する
+
+
+## License
+
+本リポジトリのソースコードはMIT Licenseの下で公開されています。
+詳細は[LICENSE](LICENSE)をご参照ください。
+
+なお、学会発表資料は、本ライセンスの適用対象外です。
