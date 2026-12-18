@@ -7,12 +7,18 @@ from torch.utils.data import TensorDataset, DataLoader
 
 # ========= 設定 =========
 INPUT_DIR   = "/workspace/data/combined_tif"
-OUTPUT_DIR  = "/workspace/outputs/mlp/embedding"
-SEED        = 42
+OUTPUT_DIR = "/workspace/outputs/mlp/embedding"
+SEED        = 44
 TRAIN_RATIO = 0.70
 VAL_RATIO   = 0.10
 TEST_RATIO  = 0.20
 assert abs(TRAIN_RATIO + VAL_RATIO + TEST_RATIO - 1.0) < 1e-8, "Split ratios must sum to 1.0"
+
+# サンプリング設定
+SAMPLING_MODE = "pure_downsample"  # "uniform" or "pure_downsample"
+PURE_DOWNSAMPLE_THRESHOLD = 0.9
+PURE_WEIGHT = 0.1
+MIXED_WEIGHT = 1.0
 
 # 学習ハイパラ
 BATCH_SIZE  = 8192
@@ -25,18 +31,18 @@ HIDDEN3     = 384
 DROPOUT     = 0.20
 
 
-# 早期終了 & LRスケジューラ
-SCHEDULER_PATIENCE  = 10     # ReduceLROnPlateau の patience
+# 早期終了 
 EARLY_STOP_PATIENCE = 20     # 改善なしエポックで停止
 
-# 複合損失
-ALPHA_AITCHISON = 0.0   # Aitchisonの割合（混合lossにしたいなら）
-USE_HUBER_AITCH = True  # Huber版Aitchisonを使用
-HUBER_DELTA     = 0.5   # Huberのデルタパラメータ
+# 損失関数
+LOSS_NAME = "aitchison"  # "aitchison" or "mae"
+USE_HUBER_AITCH = True
+HUBER_DELTA = 0.5
 
 # データ仕様
 S2_BANDS    = 10
 EMB_BANDS   = 64
+S2_Q2575_BANDS  = 30 
 N_CLASSES   = 8
 OEM_BANDS   = N_CLASSES  # OEMラベルバンド数
 IN_BANDS    = S2_BANDS   # デフォルトはS2のみ
@@ -81,9 +87,11 @@ def load_combined_tif(path):
     in_bands = total_bands - N_CLASSES
     return arr[:in_bands], arr[in_bands:in_bands+N_CLASSES], meta
 
-# NaN/Inf 除外マスク
+# NaN/Inf・教師データの全成分ゼロを除外するマスク
 def valid_mask(input_features, labels):
-    return np.isfinite(input_features).all(axis=0) & np.isfinite(labels).all(axis=0)
+    return (np.isfinite(input_features).all(axis=0)
+            & np.isfinite(labels).all(axis=0)
+            & (labels != 0).any(axis=0))
 
 # ゼロ対策（multiplicative replacement）
 def multiplicative_replacement(Y, delta=1e-5):
@@ -113,15 +121,15 @@ def infer_inbands_from_file(path: str) -> int:
 
 
 def infer_dataset_mode(in_bands: int) -> str:
-    if in_bands == S2_BANDS + EMB_BANDS:
-        return "S2+EMB"
+    if in_bands == S2_Q2575_BANDS:
+        return "S2_Q2575"
     if in_bands == S2_BANDS:
         return "S2"
     if in_bands == EMB_BANDS:
         return "EMB"
     raise RuntimeError(
         f"Unexpected in_bands={in_bands}. "
-        f"Expected {S2_BANDS+EMB_BANDS} (S2+EMB) / {S2_BANDS} (S2) / {EMB_BANDS} (EMB)."
+        f"Expected {S2_Q2575_BANDS} (S2_Q2575) / {S2_BANDS} (S2) / {EMB_BANDS} (EMB)."
     )
 
 
@@ -145,38 +153,42 @@ def check_inbands_consistency(files) -> int:
 
 def compute_minmax_over_train(train_files, mode: str, max_pix=200_000):
     in_bands = infer_inbands_from_file(train_files[0])
+
     if mode == "EMB":
-        return np.zeros((1, in_bands), dtype=np.float32), np.ones((1, in_bands), dtype=np.float32)
+        return (
+            np.zeros((1, in_bands), dtype=np.float32),
+            np.ones((1, in_bands), dtype=np.float32)
+        )
+
+    if mode not in ["S2", "S2_Q2575"]:
+        raise RuntimeError(f"Unknown mode: {mode}")
 
     mins, maxs = [], []
+
     for p in train_files:
         input_features, labels, _ = load_combined_tif(p)
         vm = valid_mask(input_features, labels)
+
         if not vm.any():
             continue
-        if mode == "S2+EMB":
-            X = input_features[:S2_BANDS, vm].T
-        else:
-            X = input_features[:, vm].T
+
+        X = input_features[:, vm].T
+
         if X.shape[0] > max_pix:
-            idx = np.random.choice(X.shape[0], size=max_pix, replace=False)
+            idx = np.random.choice(
+                X.shape[0], size=max_pix, replace=False
+            )
             X = X[idx]
+
         X_log = to_log_domain(X)
         mins.append(X_log.min(axis=0, keepdims=True))
         maxs.append(X_log.max(axis=0, keepdims=True))
 
     if not mins:
-        raise RuntimeError("Valid pixels not found for min-max computation.")
+        raise RuntimeError("Valid pixels not found.")
 
     xmin = np.vstack(mins).min(axis=0, keepdims=True)
     xmax = np.vstack(maxs).max(axis=0, keepdims=True)
-
-    if mode == "S2+EMB":
-        full_xmin = np.zeros((1, in_bands), dtype=np.float32)
-        full_xmax = np.ones((1, in_bands), dtype=np.float32)
-        full_xmin[:, :S2_BANDS] = xmin
-        full_xmax[:, :S2_BANDS] = xmax
-        return full_xmin, full_xmax
 
     return xmin.astype(np.float32), xmax.astype(np.float32)
 
@@ -186,15 +198,11 @@ def minmax_scale_X(X, xmin, xmax, mode: str = "S2", eps=1e-6):
     if mode == "EMB":
         return X.astype(np.float32)
 
-    if mode == "S2":
+    if mode in ["S2", "S2_Q2575"]:
         X_log = to_log_domain(X)
         return (X_log - xmin) / (xmax - xmin + eps)
-
-    # mode == "S2+EMB"
-    Xs = X.astype(np.float32).copy()
-    Xs2 = to_log_domain(X[:, :S2_BANDS])
-    Xs[:, :S2_BANDS] = (Xs2 - xmin[:, :S2_BANDS]) / (xmax[:, :S2_BANDS] + eps - xmin[:, :S2_BANDS])
-    return Xs
+    
+    raise RuntimeError(f"Unknown mode: {mode}")
     
 # Helmert 部分行列
 def helmert_submatrix(K: int) -> np.ndarray:
@@ -238,46 +246,151 @@ def mae_loss_torch(pred, target):
     # pred, target: (B,K) on simplex
     return torch.mean(torch.abs(pred - target))
 
-def mixed_aitchison_mae_loss(
+def compute_loss(
     pred,
     target,
     V_t,
-    alpha=0.7,          # Aitchisonの割合
+    loss_name="aitchison",
     use_huber=True,
-    eps_ait=1e-4,
+    eps_ait=1e-5,
     huber_delta=0.5,
 ):
-    """
-    loss = alpha * Aitchison + (1-alpha) * MAE
-    return: (loss_total, loss_ait, loss_mae)
-    """
-    alpha = float(alpha)
-    alpha = max(0.0, min(1.0, alpha))
+    if loss_name == "aitchison":
+        if use_huber:
+            return aitchison_huber_loss_torch(
+                pred, target, V_t,
+                delta=huber_delta,
+                eps=eps_ait
+            )
 
-    if use_huber:
-        lait = aitchison_huber_loss_torch(pred, target, V_t, delta=huber_delta, eps=eps_ait)
+        return aitchison_loss_torch(
+            pred, target, V_t,
+            eps=eps_ait
+        )
+
+    elif loss_name == "mae":
+        return mae_loss_torch(pred, target)
+
     else:
-        lait = aitchison_loss_torch(pred, target, V_t, eps=eps_ait)
-
-    lmae = mae_loss_torch(pred, target)
-    ltot = alpha * lait + (1.0 - alpha) * lmae
-    return ltot, lait.detach(), lmae.detach()
+        raise ValueError(f"Unknown loss: {loss_name}")
 
 # ---- 学習/検証ピクセルの配列化 ----
-def build_arrays(files, xmin, xmax, max_pix_per_img, delta, eps, mode: str):
-    Xs_all=[]; Ys_all=[]
+def build_arrays(files, xmin, xmax, max_pix_per_img, delta, eps, mode: str, loss_name: str):
+    Xs_all=[]; Ys_all=[]; max_fractions_all=[]
     for p in files:
         input_features, labels, _=load_combined_tif(p); vm=valid_mask(input_features, labels)
         if not vm.any(): continue
         X=input_features[:,vm].T; Y=labels[:,vm].T
         if X.shape[0]>max_pix_per_img:
             idx=np.random.choice(X.shape[0],size=max_pix_per_img,replace=False); X=X[idx]; Y=Y[idx]
+        # Pure/Mixed判定には、損失用のゼロ置換・正規化前の最大fractionを使う。
+        max_fractions_all.append(Y.max(axis=1))
         Xs=minmax_scale_X(X,xmin,xmax,mode=mode,eps=eps)
-        Ymr=multiplicative_replacement(Y,delta=delta)
-        s=Ymr.sum(axis=1,keepdims=True); s[s==0]=1.0; Ymr=Ymr/s
-        Xs_all.append(Xs.astype(np.float32)); Ys_all.append(Ymr.astype(np.float32))
+        if loss_name == "aitchison":
+            Y=multiplicative_replacement(Y,delta=delta)
+            s=Y.sum(axis=1,keepdims=True); s[s==0]=1.0; Y=Y/s
+        elif loss_name != "mae":
+            raise ValueError(f"Unknown loss: {loss_name}")
+        Xs_all.append(Xs.astype(np.float32)); Ys_all.append(Y.astype(np.float32))
     if not Xs_all: raise RuntimeError("有効ピクセルが見つかりません。")
-    return np.vstack(Xs_all), np.vstack(Ys_all)
+    return np.vstack(Xs_all), np.vstack(Ys_all), np.concatenate(max_fractions_all)
+
+def summarize_fraction_classes(max_fraction, threshold=0.9):
+    if max_fraction.size == 0:
+        return {
+            "total_samples": 0,
+            "pure_count": 0,
+            "mixed_count": 0,
+            "pure_ratio": 0.0,
+            "mixed_ratio": 0.0,
+        }
+
+    pure_mask = max_fraction >= threshold
+    pure_count = int(np.sum(pure_mask))
+    mixed_count = int(max_fraction.shape[0] - pure_count)
+    total = max_fraction.shape[0]
+    return {
+        "total_samples": total,
+        "pure_count": pure_count,
+        "mixed_count": mixed_count,
+        "pure_ratio": pure_count / total if total else 0.0,
+        "mixed_ratio": mixed_count / total if total else 0.0,
+        "threshold": threshold,
+    }
+
+
+def sample_train_pixels(train_X, train_Y, train_max_fraction, sampling_mode="uniform", epoch=0, seed=SEED,
+                       threshold=PURE_DOWNSAMPLE_THRESHOLD,
+                       pure_weight=PURE_WEIGHT, mixed_weight=MIXED_WEIGHT):
+    total = train_Y.shape[0]
+    if total == 0:
+        raise RuntimeError("Train pixels are empty.")
+
+    before = summarize_fraction_classes(train_max_fraction, threshold=threshold)
+    if sampling_mode == "uniform":
+        return train_X, train_Y, [{
+            "phase": "before",
+            "sampling_mode": sampling_mode,
+            "threshold": threshold,
+            "pure_weight": pure_weight,
+            "mixed_weight": mixed_weight,
+            "seed": seed,
+            "epoch": epoch,
+            **before,
+        }, {
+            "phase": "after",
+            "sampling_mode": sampling_mode,
+            "threshold": threshold,
+            "pure_weight": pure_weight,
+            "mixed_weight": mixed_weight,
+            "seed": seed,
+            "epoch": epoch,
+            **before,
+        }]
+
+    if sampling_mode != "pure_downsample":
+        raise ValueError(f"Unknown sampling_mode: {sampling_mode}")
+
+    weights = np.full(total, mixed_weight, dtype=np.float64)
+    weights[train_max_fraction >= threshold] = pure_weight
+    weights_sum = weights.sum()
+    if weights_sum <= 0:
+        raise RuntimeError("Sampling weights sum to zero.")
+
+    rng = np.random.default_rng(seed + epoch)
+    idx = rng.choice(total, size=total, replace=True, p=weights / weights_sum)
+    sampled_X = train_X[idx]
+    sampled_Y = train_Y[idx]
+    sampled_max_fraction = train_max_fraction[idx]
+    after = summarize_fraction_classes(sampled_max_fraction, threshold=threshold)
+
+    summary = [{
+        "phase": "before",
+        "sampling_mode": sampling_mode,
+        "threshold": threshold,
+        "pure_weight": pure_weight,
+        "mixed_weight": mixed_weight,
+        "seed": seed,
+        "epoch": epoch,
+        **before,
+    }, {
+        "phase": "after",
+        "sampling_mode": sampling_mode,
+        "threshold": threshold,
+        "pure_weight": pure_weight,
+        "mixed_weight": mixed_weight,
+        "seed": seed,
+        "epoch": epoch,
+        **after,
+    }]
+
+    pure_ratio_drop = before["pure_ratio"] - after["pure_ratio"]
+    if pure_ratio_drop < 0:
+        print(f"[SamplingWarning] pure ratio increased in pure_downsample mode: before={before['pure_ratio']:.4f}, after={after['pure_ratio']:.4f}")
+    else:
+        print(f"[Sampling] mode={sampling_mode} threshold={threshold} pure_weight={pure_weight} mixed_weight={mixed_weight} before_pure_ratio={before['pure_ratio']:.4f} after_pure_ratio={after['pure_ratio']:.4f}")
+
+    return sampled_X, sampled_Y, summary
 
 # ---- モデル ----
 class PixelMLP(nn.Module):
@@ -295,7 +408,7 @@ class PixelMLP(nn.Module):
         x=self.out(x)
         return F.softmax(x,dim=1)
 
-def aitchison_loss_torch(pred,target,V_t,eps=1e-6):
+def aitchison_loss_torch(pred,target,V_t,eps=1e-5):
     pred_l=torch.log(torch.clamp(pred,min=eps)); pred_c=pred_l - pred_l.mean(dim=1,keepdim=True)
     targ_l=torch.log(torch.clamp(target,min=eps)); targ_c=targ_l - targ_l.mean(dim=1,keepdim=True)
     pi=pred_c @ V_t; ti=targ_c @ V_t
@@ -303,89 +416,130 @@ def aitchison_loss_torch(pred,target,V_t,eps=1e-6):
     return torch.mean(d2)
 
 # ---- 学習ループ ----
-def train_with_validation(train_X,train_Y,val_X,val_Y,V,epochs,bs,lr,wd,device,eps):
+def train_with_validation(train_X,train_Y,train_max_fraction,val_X,val_Y,V,epochs,bs,lr,wd,device,eps,
+                         sampling_mode=SAMPLING_MODE,
+                         pure_threshold=PURE_DOWNSAMPLE_THRESHOLD,
+                         pure_weight=PURE_WEIGHT,
+                         mixed_weight=MIXED_WEIGHT,
+                         seed=SEED):
     in_bands = train_X.shape[1]
-    # mlpモデルを作る
     model=PixelMLP(in_bands,N_CLASSES,HIDDEN1,HIDDEN2,HIDDEN3,DROPOUT).to(device)
-    # Adamオプティマイザを作る
-    opt=torch.optim.Adam(model.parameters(),lr=lr,weight_decay=wd)# weight_decay=wdはL2正則化(過学習対策)
-    V_t=torch.from_numpy(V).to(device)# V_tをPyTorchテンソルに変換してGPUに転送
+    opt=torch.optim.Adam(model.parameters(),lr=lr,weight_decay=wd)
+    V_t=torch.from_numpy(V).to(device)
+    sampling_history=[]
 
-    # DataLoaderを作る（batchごとに取り出すためのもの）
-    tr_dl=DataLoader(TensorDataset(torch.from_numpy(train_X),torch.from_numpy(train_Y)),
-                     batch_size=bs,shuffle=True,num_workers=2,pin_memory=True) # shuffle=Trueで毎エポック順番をシャッフル
-    va_dl=DataLoader(TensorDataset(torch.from_numpy(val_X),torch.from_numpy(val_Y)),
-                     batch_size=bs,shuffle=False,num_workers=2,pin_memory=True) # 検証はシャッフル不要
-
-    steps_per_epoch = max(1, len(tr_dl))  # 1エポックあたりのステップ数（DataLoaderのバッチ数）
-
-    # OneCycleLR スケジューラを作る（学習率をエポックごとに変化させるためのもの）
+    # 1epochあたりのトレーニングサンプル数は従来と同じ
+    steps_per_epoch = max(1, int(np.ceil(train_X.shape[0] / float(bs))))
     scheduler = torch.optim.lr_scheduler.OneCycleLR(
         opt,
         max_lr=lr,
         steps_per_epoch=steps_per_epoch,
         epochs=epochs,
-        pct_start=0.1,          # 10%をウォームアップ
-        div_factor=10.0,        # 初期LR = LR/10
-        final_div_factor=10.0   # 終盤は LR/10 まで落とす
+        pct_start=0.1,
+        div_factor=10.0,
+        final_div_factor=10.0,
     )
 
-    # 最良の検証損失とその時のエポック数、改善が見られなかったエポック数、最良の状態を記録
-    best_val=float('inf'); # inf(無限大で初期化して、どんな値もこれより小さくなるようにする
+    va_dl=DataLoader(TensorDataset(torch.from_numpy(val_X),torch.from_numpy(val_Y)),
+                     batch_size=bs,shuffle=False,num_workers=2,pin_memory=True)
+
+    best_val=float('inf')
     best_ep=0; no_improve=0; best_state=None
+    history = {
+        "epoch": [],
+        "train_loss": [],
+        "val_loss": [],
+        "lr": [],
+    }
 
-    for ep in range(1,epochs+1): # エポックループ（1からEPOCHSまで）
-        # --- 学習　---
-        model.train() # 学習モードにする（ドロップアウトなどが有効になる） 
-        tr_loss=0.0; tr_a_loss=0.0; tr_m_loss=0.0; n_b=0
+    for ep in range(1,epochs+1):
+        epoch_train_X, epoch_train_Y, epoch_summary = sample_train_pixels(
+            train_X,
+            train_Y,
+            train_max_fraction,
+            sampling_mode=sampling_mode,
+            epoch=ep,
+            seed=seed,
+            threshold=pure_threshold,
+            pure_weight=pure_weight,
+            mixed_weight=mixed_weight,
+        )
+        sampling_history.extend(epoch_summary)
 
-        for xb,yb in tr_dl: #batchを1つづつdlから取り出す　xbは特徴量、ybはラベル
-            xb=xb.to(device,dtype=torch.float32); yb=yb.to(device,dtype=torch.float32) # GPUに転送して型をfloat32にする
-            # 予測を行う
+        tr_dl=DataLoader(TensorDataset(torch.from_numpy(epoch_train_X),torch.from_numpy(epoch_train_Y)),
+                         batch_size=bs,shuffle=True,num_workers=2,pin_memory=True)
+
+        if ep == 1:
+            print(f"[Sampling] samples_per_epoch={epoch_train_X.shape[0]} mode={sampling_mode} threshold={pure_threshold} pure_weight={pure_weight} mixed_weight={mixed_weight}")
+
+        model.train()
+        tr_loss = 0.0
+        n_samples = 0
+        for xb,yb in tr_dl:
+            xb=xb.to(device,dtype=torch.float32); yb=yb.to(device,dtype=torch.float32)
             pred=model(xb)
-            # trainは複合損失 lossは合計、laはAitchison、lmはMAE
-            loss, la, lm = mixed_aitchison_mae_loss( 
-                pred, yb, V_t,
-                alpha=ALPHA_AITCHISON,
+            loss = compute_loss(
+                pred,
+                yb,
+                V_t,
+                loss_name=LOSS_NAME,
                 use_huber=USE_HUBER_AITCH,
-                eps_ait=1e-4,
+                eps_ait=1e-5,
                 huber_delta=HUBER_DELTA,
             )
 
-            opt.zero_grad() # greadient(勾配)を初期化
-            loss.backward() # 勾配を計算
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)     # ← 勾配クリップを追加
-            # 勾配を更新
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             opt.step()
+            scheduler.step()
+            tr_loss += loss.item() * xb.size(0)
+            n_samples += xb.size(0)
 
-            scheduler.step() 
-            tr_loss+=loss.item(); tr_a_loss+=float(la); tr_m_loss+=float(lm); n_b+=1 #バッチ数カウント
-        
-        # バッチ数で割って平均損失を計算(maxで0での割り算回避)
-        tr_loss/=max(n_b,1); tr_a_loss/=max(n_b,1); tr_m_loss/=max(n_b,1)
+        tr_loss /= max(n_samples, 1)
 
+        model.eval()
+        va_sum = 0.0
+        n_val_samples = 0
 
-        # --- Validation ---
-        model.eval(); va_sum=0.0; n_b=0 # 検証モードにする　va_sumは検証損失の合計、n_bは検証バッチ数
+        with torch.no_grad():
+            for xb, yb in va_dl:
+                xb = xb.to(device, dtype=torch.float32)
+                yb = yb.to(device, dtype=torch.float32)
 
-        with torch.no_grad(): # 勾配計算しない
-            for xb,yb in va_dl: 
-                # バッチを1つづつ取り出す
-                xb=xb.to(device,dtype=torch.float32); yb=yb.to(device,dtype=torch.float32)
+                pr = model(xb)
 
-                # 予測して損失を計算する
-                pr=model(xb) 
-                l=aitchison_loss_torch(pr,yb,V_t,eps=eps)
+                loss = compute_loss(
+                    pr,
+                    yb,
+                    V_t,
+                    loss_name=LOSS_NAME,
+                    use_huber=USE_HUBER_AITCH,
+                    eps_ait=1e-5,
+                    huber_delta=HUBER_DELTA,
+                )
 
-                # 検証損失を合計 バッチ数をカウント
-                va_sum+=l.item(); n_b+=1
-        # バッチ数で割って平均を計算
-        if n_b==0:
-            va_loss = float('inf') 
-        else:
-            va_loss = va_sum/n_b
+                va_sum += loss.item() * xb.size(0)
+                n_val_samples += xb.size(0)
 
-        print(f"[Epoch {ep:03d}] train={tr_loss:.6f} (ait={tr_a_loss:.6f}, mae={tr_m_loss:.6f})  val={va_loss:.6f}  lr={opt.param_groups[0]['lr']:.2e}")
+        va_loss = (
+            va_sum / n_val_samples
+            if n_val_samples > 0
+            else float("inf")
+        )
+
+        print(
+            f"[Epoch {ep:03d}] "
+            f"loss={LOSS_NAME} "
+            f"train={tr_loss:.6f} "
+            f"val={va_loss:.6f} "
+            f"lr={opt.param_groups[0]['lr']:.2e}"
+        )
+
+        history["epoch"].append(ep)
+        history["train_loss"].append(tr_loss)
+        history["val_loss"].append(va_loss)
+        history["lr"].append(opt.param_groups[0]["lr"])
 
         if va_loss+1e-9 < best_val:
             best_val=va_loss; best_ep=ep; no_improve=0
@@ -398,17 +552,17 @@ def train_with_validation(train_X,train_Y,val_X,val_Y,V,epochs,bs,lr,wd,device,e
 
     if best_state is not None:
         model.load_state_dict(best_state)
-    return model, best_val, best_ep
+    return model, best_val, best_ep, history, sampling_history
 
 # ---- 予想 & 評価 ----
 def predict_single_image_metric_and_save_mlp(tif_path, model, xmin, xmax, V, eps, delta, device, mode: str, out_tif_path=None):
     input_features, labels, meta = load_combined_tif(tif_path)
 
-    # NaN/Inf除外マスク(vmはvalid_maskの略)
+    # NaN/Inf・教師データの全成分ゼロを除外するマスク
     vm = valid_mask(input_features, labels)
     # 予測対象ピクセルがない場合(vmがFalseの場合はスキップ）（NaNで返す） 
     if not vm.any(): 
-        return os.path.basename(tif_path), np.nan, np.nan
+        return os.path.basename(tif_path), np.nan, np.nan, np.nan
     
     #[:,vm]で有効ピクセルのみ抽出して転置（行がピクセル数、列がバンド/クラス）
     X = input_features[:,vm].T 
@@ -439,12 +593,12 @@ def predict_single_image_metric_and_save_mlp(tif_path, model, xmin, xmax, V, eps
 
     # mRMSE を計算
     rmse_per_class = np.sqrt(
-        np.mean((out - Ymr) ** 2, axis=0)
+        np.mean((out - Y) ** 2, axis=0)
     )
     mrmse = float(np.mean(rmse_per_class))
 
     # MAE を計算
-    mae = float(np.mean(np.abs(out - Ymr)))
+    mae = float(np.mean(np.abs(out - Y)))
 
     # GeoTIFF保存（オプション）
     if out_tif_path is not None:
@@ -473,8 +627,6 @@ def predict_single_image_metric_and_save_mlp(tif_path, model, xmin, xmax, V, eps
 
 def predict_images_metric_and_save_mlp(files, model, xmin, xmax, V, eps, delta, device, mode: str, preds_dir=None):
     rows = []
-    total_d2_sum = 0.0
-    total_count = 0
     mrmse_values = []
     mae_values = []
 
@@ -489,10 +641,10 @@ def predict_images_metric_and_save_mlp(files, model, xmin, xmax, V, eps, delta, 
 
         rows.append({"image": image_name, "mean_aitchison_ilr": mean_ait, "mrmse": mrmse, "mae": mae})
 
-    if not np.isnan(mrmse):
-        mrmse_values.append(mrmse)
-    if not np.isnan(mae):
-        mae_values.append(mae)
+        if not np.isnan(mrmse):
+            mrmse_values.append(mrmse)
+        if not np.isnan(mae):
+            mae_values.append(mae)
 
     valid_ait = [
         r["mean_aitchison_ilr"]
@@ -566,18 +718,36 @@ def main():
     scaler={"xmin":xmin.tolist(),"xmax":xmax.tolist(),"eps":EPS_LOG}
 
     # --- 配列化 ---
-    train_X,train_Y=build_arrays(train_files,xmin,xmax,MAX_PIX_PER_IMG_TRAIN,DELTA_ZERO,EPS_LOG,mode=MODE)
-    val_X,val_Y    =build_arrays(val_files,  xmin,xmax,MAX_PIX_PER_IMG_VAL,  DELTA_ZERO,EPS_LOG,mode=MODE)
+    train_X,train_Y,train_max_fraction=build_arrays(train_files,xmin,xmax,MAX_PIX_PER_IMG_TRAIN,DELTA_ZERO,EPS_LOG,mode=MODE,loss_name=LOSS_NAME)
+    val_X,val_Y,_ =build_arrays(val_files,  xmin,xmax,MAX_PIX_PER_IMG_VAL,  DELTA_ZERO,EPS_LOG,mode=MODE,loss_name=LOSS_NAME)
     print(f"[TrainData] X={train_X.shape} Y={train_Y.shape}  [ValData] X={val_X.shape} Y={val_Y.shape}")
        
     V=helmert_submatrix(N_CLASSES)
 
     # --- 学習 ---
-    model,best_val,best_ep = train_with_validation(
-        train_X,train_Y,val_X,val_Y,V,
-        epochs=EPOCHS,bs=BATCH_SIZE,lr=LR,wd=WEIGHT_DECAY,device=DEVICE,eps=EPS_LOG
+    model,best_val,best_ep,history,sampling_history = train_with_validation(
+        train_X,train_Y,train_max_fraction,val_X,val_Y,V,
+        epochs=EPOCHS,bs=BATCH_SIZE,lr=LR,wd=WEIGHT_DECAY,device=DEVICE,eps=EPS_LOG,
+        sampling_mode=SAMPLING_MODE,
+        pure_threshold=PURE_DOWNSAMPLE_THRESHOLD,
+        pure_weight=PURE_WEIGHT,
+        mixed_weight=MIXED_WEIGHT,
+        seed=SEED,
     )
-    print(f"[Best] epoch={best_ep}  val_aitchison={best_val:.6f}")
+    print(f"[Best] epoch={best_ep}  val_{LOSS_NAME}={best_val:.6f}")
+
+    # --- 学習履歴の保存（ここに追加） ---
+    pd.DataFrame(history).to_csv(
+        os.path.join(run_dir, "loss_history.csv"),
+        index=False
+    )
+
+    # --- サンプリング履歴の保存 ---
+    if sampling_history:
+        sampling_df = pd.DataFrame(sampling_history)
+        sampling_csv = os.path.join(run_dir, "sampling_summary.csv")
+        sampling_df.to_csv(sampling_csv, index=False)
+        print(f"[Saved] sampling_summary.csv: {sampling_csv}")
 
     # --- 検証（Val）を全件評価 ---
     rows_val, val_global_mean, val_global_mrmse, val_global_mae = predict_images_metric_and_save_mlp(
@@ -629,18 +799,29 @@ def main():
     print("[Saved] metrics_val_all.csv / metrics_test_all.csv")
 
     # --- 設定・モデル保存 ---
+    config_dict = {
+        "input_dir":INPUT_DIR,"output_dir":run_dir,"seed":SEED,
+        "sampling_mode":SAMPLING_MODE,
+        "pure_downsample_threshold":PURE_DOWNSAMPLE_THRESHOLD,
+        "pure_downsample_pure_weight":PURE_WEIGHT,
+        "pure_downsample_mixed_weight":MIXED_WEIGHT,
+        "train_ratio":TRAIN_RATIO,"batch_size":BATCH_SIZE,
+        "epochs":EPOCHS,"lr":LR,"weight_decay":WEIGHT_DECAY,"dropout":DROPOUT,
+        "h1":HIDDEN1,"h2":HIDDEN2,"h3":HIDDEN3,
+        "delta_zero":DELTA_ZERO,"eps_log":EPS_LOG,
+        "max_pix_per_img_train":MAX_PIX_PER_IMG_TRAIN,"max_pix_per_img_val":MAX_PIX_PER_IMG_VAL,
+        "device":str(DEVICE),"loss": LOSS_NAME,
+        "early_stop_patience":EARLY_STOP_PATIENCE,
+        "use_huber_aitch":USE_HUBER_AITCH,"huber_delta":HUBER_DELTA
+    }
     with open(os.path.join(run_dir,"config.json"),"w",encoding="utf-8") as f:
-        json.dump({
-            "input_dir":INPUT_DIR,"output_dir":run_dir,"seed":SEED,
-            "train_ratio":TRAIN_RATIO,"batch_size":BATCH_SIZE,
-            "epochs":EPOCHS,"lr":LR,"weight_decay":WEIGHT_DECAY,"dropout":DROPOUT,
-            "h1":HIDDEN1,"h2":HIDDEN2,"h3":HIDDEN3,
-            "delta_zero":DELTA_ZERO,"eps_log":EPS_LOG,
-            "max_pix_per_img_train":MAX_PIX_PER_IMG_TRAIN,"max_pix_per_img_val":MAX_PIX_PER_IMG_VAL,
-            "device":str(DEVICE),"loss": "mixed_aitchison_mae",
-            "scheduler_patience":SCHEDULER_PATIENCE,"early_stop_patience":EARLY_STOP_PATIENCE,
-            "alpha_aitchison":ALPHA_AITCHISON,"use_huber_aitch":USE_HUBER_AITCH,"huber_delta":HUBER_DELTA
-        }, f, ensure_ascii=False, indent=2)
+        json.dump(config_dict, f, ensure_ascii=False, indent=2)
+    
+    # metricsディレクトリにもconfig.jsonを保存
+    metrics_dir = os.path.join(run_dir, "metrics")
+    os.makedirs(metrics_dir, exist_ok=True)
+    with open(os.path.join(metrics_dir,"config.json"),"w",encoding="utf-8") as f:
+        json.dump(config_dict, f, ensure_ascii=False, indent=2)
 
     with open(os.path.join(run_dir,"scaler.json"),"w",encoding="utf-8") as f:
         json.dump(scaler,f,indent=2)
